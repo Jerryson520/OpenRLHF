@@ -72,13 +72,24 @@ class SFTDataset(Dataset):
             if tokenizer_chat_template:
                 self.tokenizer.chat_template = tokenizer_chat_template
 
-        # Parallel loading datasets
-        processed_dataset = dataset.map(
-            self.process_data,
-            remove_columns=dataset.column_names,
-            num_proc=num_processors,
-        )
-        processed_dataset = processed_dataset.filter(lambda x: x["prompt"] is not None)
+        # SWE-Master 的预处理流水线已经为多轮轨迹生成了以下字段。训练时直接
+        # 使用它们，避免每个 distributed rank 再次执行 chat template、分词和
+        # response range 计算。否则 4 个 rank × num_processors 会重复处理同一
+        # 份长上下文数据，并可能让部分 rank 在进入 collective 前等待超时。
+        pretokenized_columns = {"prompt", "response", "prompt_ids_len", "response_ranges"}
+        use_pretokenized_multiturn = self.multiturn and pretokenized_columns.issubset(dataset.column_names)
+
+        if use_pretokenized_multiturn:
+            self.strategy.print("Using preprocessed multiturn SFT fields; skipping dataset.map tokenization")
+            processed_dataset = dataset.filter(lambda x: x["prompt"] is not None)
+        else:
+            # Raw/non-multiturn datasets still use the standard OpenRLHF path.
+            processed_dataset = dataset.map(
+                self.process_data,
+                remove_columns=dataset.column_names,
+                num_proc=num_processors,
+            )
+            processed_dataset = processed_dataset.filter(lambda x: x["prompt"] is not None)
 
         # Store the processed data in class attributes
         self.prompts = processed_dataset["prompt"]

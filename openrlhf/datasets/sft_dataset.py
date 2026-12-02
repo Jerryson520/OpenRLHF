@@ -66,6 +66,54 @@ class SFTDataset(Dataset):
         self.output_key = getattr(self.strategy.args.data, "output_key", None)
         self.apply_chat_template = getattr(self.strategy.args.data, "apply_chat_template", False)
 
+        columns = set(dataset.column_names)
+        token_columns = {"input_ids", "loss_mask"}
+        aligned_columns = token_columns | {"preprocess_schema_version"}
+        self.use_aligned_pretokenized = "preprocess_schema_version" in columns or token_columns.issubset(columns)
+        if self.use_aligned_pretokenized and not aligned_columns.issubset(columns):
+            missing = sorted(aligned_columns - columns)
+            raise ValueError(f"Malformed aligned SFT dataset; missing columns: {missing}")
+
+        if self.use_aligned_pretokenized:
+            if self.multiturn or self.apply_chat_template:
+                raise ValueError(
+                    "Aligned pretokenized SFT data must not enable multiturn or apply_chat_template"
+                )
+            supported_schemas = {
+                "leaf-pretokenized-template-v2",
+                "leaf-pretokenized-qwen3-thinking-trl-v1",
+                "mimo-pretokenized-qwen35-thinking-v1",
+            }
+            for index in range(len(dataset)):
+                row = dataset[index]
+                input_ids = row["input_ids"]
+                loss_mask = row["loss_mask"]
+                if row["preprocess_schema_version"] not in supported_schemas:
+                    raise ValueError(
+                        f"Aligned SFT row {index} has unsupported preprocess_schema_version: "
+                        f"{row['preprocess_schema_version']!r}"
+                    )
+                if not isinstance(input_ids, list) or not input_ids:
+                    raise ValueError(f"Aligned SFT row {index} has empty or invalid input_ids")
+                if not isinstance(loss_mask, list) or len(input_ids) != len(loss_mask):
+                    raise ValueError(f"Aligned SFT row {index} has mismatched input_ids/loss_mask")
+                if len(input_ids) > self.max_length:
+                    raise ValueError(
+                        f"Aligned SFT row {index} has {len(input_ids)} tokens, exceeding {self.max_length}"
+                    )
+                if any(value not in (0, 1) for value in loss_mask):
+                    raise ValueError(f"Aligned SFT row {index} has a non-binary loss_mask")
+                if not any(loss_mask):
+                    raise ValueError(f"Aligned SFT row {index} has no supervised tokens")
+            self.input_ids = dataset["input_ids"]
+            self.loss_masks = dataset["loss_mask"]
+            self.prompts = [None] * len(dataset)
+            self.responses = [None] * len(dataset)
+            self.prompt_ids_lens = [0] * len(dataset)
+            self.response_ranges = None
+            self.strategy.print("Using aligned pretokenized SFT input_ids/loss_mask")
+            return
+
         if self.apply_chat_template:
             self.apply_chat_template = self.tokenizer.apply_chat_template
             tokenizer_chat_template = getattr(self.strategy.args.data, "tokenizer_chat_template", None)
@@ -181,6 +229,12 @@ class SFTDataset(Dataset):
         return length
 
     def __getitem__(self, idx):
+        if self.use_aligned_pretokenized:
+            input_ids = torch.tensor(self.input_ids[idx], dtype=torch.long).unsqueeze(0)
+            attention_mask = torch.ones_like(input_ids, dtype=torch.long)
+            loss_mask = torch.tensor(self.loss_masks[idx], dtype=torch.float32).unsqueeze(0)
+            return input_ids, attention_mask, loss_mask
+
         prompt = self.prompts[idx]
         response = self.responses[idx]
 

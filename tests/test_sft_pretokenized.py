@@ -18,6 +18,9 @@ class FakeDataset:
     def filter(self, predicate):
         return FakeDataset([row for row in self.rows if predicate(row)])
 
+    def __len__(self):
+        return len(self.rows)
+
     def __getitem__(self, key):
         if isinstance(key, int):
             return self.rows[key]
